@@ -139,6 +139,12 @@ describe("registerMCRServiceWorker", () => {
             assert.deepEqual(browser.messages, []);
         });
 
+        it("does not wait for the update check if the page is already controlled", async () => {
+            const browser = installBrowser({ controller: script, onRegister: () => new Promise(() => {}) });
+            assert.equal(await stateOf(registerMCRServiceWorker()), true);
+            assert.equal(browser.registrations.length, 1, "registers anyway, so that updates are found");
+        });
+
         it("waits on the first visit until the new worker controls the page", async () => {
             const browser = installBrowser();
             const ready = registerMCRServiceWorker();
@@ -178,6 +184,16 @@ describe("registerMCRServiceWorker", () => {
         it("returns false and warns after the timeout", async () => {
             const browser = installBrowser();
             assert.equal(await registerMCRServiceWorker({ timeout: 10 }), false);
+            assert.equal(browser.logs.filter((l) => l.level === "warn").length, 1);
+        });
+
+        it("includes a stalled registration in the timeout", async () => {
+            // e.g. the request for the service worker script does not finish
+            const browser = installBrowser({ onRegister: () => new Promise(() => {}) });
+            const ready = registerMCRServiceWorker({ timeout: 10 });
+
+            const timedOut = new Promise((resolve) => setTimeout(() => resolve("still pending"), 200));
+            assert.equal(await Promise.race([ready, timedOut]), false);
             assert.equal(browser.logs.filter((l) => l.level === "warn").length, 1);
         });
     });

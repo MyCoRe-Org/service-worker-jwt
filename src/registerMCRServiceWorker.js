@@ -50,28 +50,36 @@ export async function registerMCRServiceWorker(options = {}) {
         container.addEventListener("controllerchange", onControllerChange);
     });
 
-    let registration;
-    try {
-        registration = await container.register(scriptURL.href, { scope: baseURL.href });
-    } catch (error) {
-        console.error("MCR Service Worker: registration failed", error);
-        stopWaiting(false);
-        return false;
-    }
-    if (isControlled()) {
-        stopWaiting(true);
-        return true;
-    }
-    // A worker that is still installing takes control on activation. An active worker does
-    // not control this page after a hard reload (which bypasses service workers), so ask it to.
-    if (registration.active?.scriptURL === scriptURL.href) {
-        registration.active.postMessage({ type: "claim" });
-    }
-
+    // The timeout covers the registration too: fetching the script may stall.
+    const timeout = options.timeout ?? 10000;
     const timer = setTimeout(() => {
-        console.warn("MCR Service Worker: page not controlled after", options.timeout ?? 10000, "ms");
+        console.warn("MCR Service Worker: page not controlled after", timeout, "ms");
         stopWaiting(false);
-    }, options.timeout ?? 10000);
+    }, timeout);
+    if (isControlled()) {
+        // Registering again only checks for an update, the page need not wait for that.
+        stopWaiting(true);
+    }
+    (async () => {
+        let registration;
+        try {
+            registration = await container.register(scriptURL.href, { scope: baseURL.href });
+        } catch (error) {
+            console.error("MCR Service Worker: registration failed", error);
+            stopWaiting(false);
+            return;
+        }
+        if (isControlled()) {
+            stopWaiting(true);
+            return;
+        }
+        // A worker that is still installing takes control on activation. An active worker does
+        // not control this page after a hard reload (which bypasses service workers), so ask it to.
+        if (registration.active?.scriptURL === scriptURL.href) {
+            registration.active.postMessage({ type: "claim" });
+        }
+    })();
+
     const result = await controlled;
     clearTimeout(timer);
     return result;
