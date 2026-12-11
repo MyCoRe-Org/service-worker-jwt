@@ -16,7 +16,30 @@ import vm from "node:vm";
 const SCRIPT_PATH = fileURLToPath(new URL("../../src/mcrServiceWorker.js", import.meta.url));
 const SCRIPT_SOURCE = readFileSync(SCRIPT_PATH, "utf8");
 
-export function startServiceWorker({ server, scriptUrl = server.origin + server.contextPath + "mcrServiceWorker.js" }) {
+// Browsers allow only CORS-safelisted request headers on "no-cors" requests (e.g. from <img>) and
+// silently drop all others, Authorization included. Node does not, so the worker gets this Request.
+const NO_CORS_HEADERS = new Set(["accept", "accept-language", "content-language", "content-type", "range"]);
+class BrowserRequest extends Request {
+    constructor(input, init) {
+        super(input, init);
+        if (this.mode === "no-cors") {
+            for (const name of [...this.headers.keys()]) {
+                if (!NO_CORS_HEADERS.has(name)) {
+                    this.headers.delete(name);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @param {object} options
+ * @param {FakeMyCoRe} options.server  network the worker talks to
+ * @param {string} [options.scriptUrl] URL the worker was registered with, including query parameters
+ * @param {string} [options.scope]     registration scope, by default the directory of the script
+ * @param {Function} [options.onClaim] called when the worker calls clients.claim()
+ */
+export function startServiceWorker({ server, scriptUrl = server.scriptUrl, scope, onClaim = () => {} }) {
     const location = new URL(scriptUrl);
     const listeners = new Map();
     const pending = new Set();
@@ -43,7 +66,7 @@ export function startServiceWorker({ server, scriptUrl = server.origin + server.
                 : init === undefined ? input : new Request(input, init);
             return track(server.fetch(request));
         },
-        Request,
+        Request: BrowserRequest,
         Response,
         Headers,
         URL,
@@ -74,11 +97,12 @@ export function startServiceWorker({ server, scriptUrl = server.origin + server.
         clients: {
             claim() {
                 clientsClaimCalled = true;
+                onClaim();
                 return Promise.resolve();
             },
             matchAll: () => Promise.resolve([]),
         },
-        registration: { scope: new URL(".", location).href },
+        registration: { scope: new URL(scope ?? ".", location).href },
     };
     sandbox.self = sandbox;
     vm.createContext(sandbox);
@@ -122,7 +146,12 @@ export function startServiceWorker({ server, scriptUrl = server.origin + server.
 
         /** Delivers a message from a page; data is structured-cloned like postMessage does. */
         postMessage(data) {
-            dispatch("message", { data: structuredClone(data), origin: location.origin, source: null });
+            dispatch("message", {
+                data: structuredClone(data),
+                origin: location.origin,
+                source: null,
+                waitUntil: (p) => track(p),
+            });
         },
 
         /**
