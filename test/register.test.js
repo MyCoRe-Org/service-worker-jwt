@@ -1,47 +1,65 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { registerMCRServiceWorker } from "../src/registerMCRServiceWorker.js";
+import { notifySessionChanged, registerMCRServiceWorker } from "../src/registerMCRServiceWorker.js";
 import { FakeMyCoRe } from "./helpers/fake-mycore.js";
-import { startActiveServiceWorker, startServiceWorker } from "./helpers/sw-harness.js";
-
-const knownBug = (description) => ({ todo: `known bug: ${description}` });
+import { startServiceWorker } from "./helpers/sw-harness.js";
 
 const ORIGIN = "https://repo.example.org";
-const BROWSER_GLOBALS = ["navigator", "document", "location", "console"];
+const BROWSER_GLOBALS = ["navigator", "document", "console"];
 
 /**
  * Installs fake browser globals for the page that calls registerMCRServiceWorker().
- * `state` is the state register() reports: "installing", "waiting" or "active".
+ *
+ * @param {object} [options]
+ * @param {boolean} [options.serviceWorker] whether the browser supports service workers
+ * @param {string} [options.controller] script URL of the worker controlling the page on load
+ * @param {Error} [options.registerError] error register() fails with
+ * @param {Function} [options.onRegister] (url, options, browser) => registration; by default a
+ *        registration with an installing worker
  */
-function installBrowser({ state = "active", serviceWorker = true, registerError, onRegister } = {}) {
+function installBrowser({ serviceWorker = true, controller, registerError, onRegister } = {}) {
+    const container = new EventTarget();
     const browser = {
+        container,
         registrations: [],
         messages: [],
-        reloads: 0,
         logs: [],
-    };
-    const worker = { postMessage: (data) => browser.messages.push(structuredClone(data)) };
-    const container = {
-        async register(url, options) {
-            browser.registrations.push({ url: String(url), options });
-            if (registerError) {
-                throw registerError;
-            }
-            const registration = { installing: null, waiting: null, active: null };
-            registration[state] = onRegister ? await onRegister(String(url)) : worker;
-            return registration;
+        worker(scriptURL, onMessage = (data) => browser.messages.push({ to: scriptURL, data })) {
+            return { scriptURL, postMessage: (data) => onMessage(structuredClone(data)) };
         },
+        /** The browser makes `worker` the controller of the page, as clients.claim() does. */
+        takeControl(worker) {
+            container.controller = worker;
+            container.dispatchEvent(new Event("controllerchange"));
+        },
+    };
+    container.controller = controller ? browser.worker(controller) : null;
+    container.register = async (url, options) => {
+        browser.registrations.push({ url: String(url), options });
+        if (registerError) {
+            throw registerError;
+        }
+        if (onRegister) {
+            return onRegister(String(url), options, browser);
+        }
+        return { installing: browser.worker(String(url)), waiting: null, active: null };
     };
 
     const define = (name, value) =>
         Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
     define("navigator", serviceWorker ? { serviceWorker: container } : {});
-    define("document", { location: { origin: ORIGIN } });
-    define("location", { origin: ORIGIN, reload: () => browser.reloads++ });
+    define("document", { location: { origin: ORIGIN, href: ORIGIN + "/mir/content/index.html" } });
     const log = (level) => (...args) => browser.logs.push({ level, args });
-    define("console", { ...console, log: log("log"), error: log("error") });
+    define("console", { ...console, log: log("log"), warn: log("warn"), error: log("error") });
     return browser;
+}
+
+/** Resolves to "pending" if `promise` has not settled after the current tasks ran. */
+async function stateOf(promise) {
+    const pending = {};
+    const result = await Promise.race([promise, new Promise((resolve) => setImmediate(() => resolve(pending)))]);
+    return result === pending ? "pending" : result;
 }
 
 describe("registerMCRServiceWorker", () => {
@@ -59,113 +77,192 @@ describe("registerMCRServiceWorker", () => {
         }
     });
 
-    it("does nothing if the browser has no service worker support", async () => {
-        const browser = installBrowser({ serviceWorker: false });
-        await registerMCRServiceWorker({ jwtResource: "/rsc/jwt/" });
-        assert.deepEqual(browser.registrations, []);
-    });
-
-    it("registers the worker at the origin by default", async () => {
-        const browser = installBrowser();
-        await registerMCRServiceWorker();
-        assert.equal(browser.registrations.length, 1);
-        assert.equal(new URL(browser.registrations[0].url, ORIGIN).pathname, "/mcrServiceWorker.js");
-    });
-
-    it("registers the worker below webApplicationBaseURL", async () => {
-        const browser = installBrowser();
-        await registerMCRServiceWorker({ webApplicationBaseURL: ORIGIN + "/mir/" });
-        assert.equal(new URL(browser.registrations[0].url).pathname, "/mir/mcrServiceWorker.js");
-    });
-
-    it("accepts webApplicationBaseURL without trailing slash",
-        knownBug("the script URL is built by plain string concatenation"), async () => {
-            const browser = installBrowser();
-            await registerMCRServiceWorker({ webApplicationBaseURL: ORIGIN + "/mir" });
-            assert.equal(new URL(browser.registrations[0].url).pathname, "/mir/mcrServiceWorker.js");
+    describe("registration", () => {
+        it("returns false if the browser has no service worker support", async () => {
+            installBrowser({ serviceWorker: false });
+            assert.equal(await registerMCRServiceWorker(), false);
         });
 
-    it("reloads the page once after the first installation", async () => {
-        const browser = installBrowser({ state: "installing" });
-        await registerMCRServiceWorker({ jwtResource: "/rsc/jwt/" });
-        assert.equal(browser.reloads, 1);
+        it("registers the worker at the origin by default", async () => {
+            const browser = installBrowser({ controller: ORIGIN + "/mcrServiceWorker.js" });
+            await registerMCRServiceWorker();
+            assert.deepEqual(browser.registrations, [
+                { url: ORIGIN + "/mcrServiceWorker.js", options: { scope: ORIGIN + "/" } },
+            ]);
+        });
+
+        for (const base of [ORIGIN + "/mir/", ORIGIN + "/mir"]) {
+            it(`registers the worker with webApplicationBaseURL as scope (${base})`, async () => {
+                const browser = installBrowser({ controller: ORIGIN + "/mir/mcrServiceWorker.js" });
+                await registerMCRServiceWorker({ webApplicationBaseURL: base });
+                assert.deepEqual(browser.registrations, [
+                    { url: ORIGIN + "/mir/mcrServiceWorker.js", options: { scope: ORIGIN + "/mir/" } },
+                ]);
+            });
+        }
+
+        it("passes jwtResource and apiBaseURLs as absolute URLs in the script URL", async () => {
+            const browser = installBrowser();
+            registerMCRServiceWorker({
+                webApplicationBaseURL: ORIGIN + "/mir/",
+                jwtResource: "rsc/jwt/",
+                apiBaseURLs: ["api/", "https://api.example.org/v2/"],
+            });
+            await new Promise((resolve) => setImmediate(resolve));
+
+            const url = new URL(browser.registrations[0].url);
+            assert.equal(url.pathname, "/mir/mcrServiceWorker.js");
+            assert.equal(url.searchParams.get("jwtResource"), ORIGIN + "/mir/rsc/jwt/");
+            assert.deepEqual(url.searchParams.getAll("api"), [ORIGIN + "/mir/api/", "https://api.example.org/v2/"]);
+        });
+
+        it("returns false at once for a page outside of webApplicationBaseURL", async () => {
+            const browser = installBrowser(); // page is below /mir/
+            assert.equal(await registerMCRServiceWorker({ webApplicationBaseURL: ORIGIN + "/other/" }), false);
+            assert.deepEqual(browser.registrations, []);
+            assert.equal(browser.logs.filter((l) => l.level === "warn").length, 1);
+        });
+
+        it("returns false and logs if the registration fails", async () => {
+            const browser = installBrowser({ registerError: new TypeError("SecurityError") });
+            assert.equal(await registerMCRServiceWorker(), false);
+            assert.equal(browser.logs.filter((l) => l.level === "error").length, 1);
+        });
     });
 
-    it("sends the options to an active worker", async () => {
-        const browser = installBrowser({ state: "active" });
-        const options = {
-            webApplicationBaseURL: ORIGIN + "/mir/",
-            jwtResource: ORIGIN + "/mir/rsc/jwt/",
-            apiUrlPattern: /^https:\/\/repo\.example\.org\/mir\/api\//,
-            jwtAuth: "Basic YWRtaW46c2VjcmV0",
-        };
-        await registerMCRServiceWorker(options);
+    describe("waiting for control", () => {
+        const script = ORIGIN + "/mcrServiceWorker.js";
 
-        assert.equal(browser.reloads, 0);
-        const received = Object.assign({}, ...browser.messages);
-        assert.equal(received.jwtResource, options.jwtResource);
-        assert.equal(received.jwtAuth, options.jwtAuth);
-        assert.equal(String(received.apiUrlPattern), String(options.apiUrlPattern));
+        it("resolves at once if the page is already controlled by the worker", async () => {
+            const browser = installBrowser({ controller: script });
+            assert.equal(await registerMCRServiceWorker(), true);
+            assert.deepEqual(browser.messages, []);
+        });
+
+        it("waits on the first visit until the new worker controls the page", async () => {
+            const browser = installBrowser();
+            const ready = registerMCRServiceWorker();
+
+            assert.equal(await stateOf(ready), "pending");
+            browser.takeControl(browser.worker(script));
+            assert.equal(await ready, true);
+        });
+
+        it("asks the active worker to take control after a hard reload", async () => {
+            const browser = installBrowser({
+                onRegister: (url, options, b) => ({ installing: null, waiting: null, active: b.worker(url) }),
+            });
+            const ready = registerMCRServiceWorker();
+
+            assert.equal(await stateOf(ready), "pending");
+            assert.deepEqual(browser.messages, [{ to: script, data: { type: "claim" } }]);
+            browser.takeControl(browser.worker(script));
+            assert.equal(await ready, true);
+        });
+
+        it("waits for the worker with the current configuration, not an older one", async () => {
+            const browser = installBrowser({
+                controller: script,
+                onRegister: (url, options, b) => ({ installing: b.worker(url), waiting: null, active: b.worker(script) }),
+            });
+            const ready = registerMCRServiceWorker({ jwtResource: "/rsc/jwt/" });
+
+            assert.equal(await stateOf(ready), "pending");
+            assert.deepEqual(browser.messages, [], "the old worker is not asked to take control");
+            browser.takeControl(browser.worker(ORIGIN + "/unrelated.js"));
+            assert.equal(await stateOf(ready), "pending");
+            browser.takeControl(browser.worker(browser.registrations[0].url));
+            assert.equal(await ready, true);
+        });
+
+        it("returns false and warns after the timeout", async () => {
+            const browser = installBrowser();
+            assert.equal(await registerMCRServiceWorker({ timeout: 10 }), false);
+            assert.equal(browser.logs.filter((l) => l.level === "warn").length, 1);
+        });
     });
 
-    it("sends no messages without options", async () => {
-        const browser = installBrowser({ state: "active" });
-        await registerMCRServiceWorker();
-        assert.deepEqual(browser.messages, []);
-    });
+    describe("notifySessionChanged", () => {
+        it("tells the controlling worker", () => {
+            const browser = installBrowser({ controller: ORIGIN + "/mcrServiceWorker.js" });
+            notifySessionChanged();
+            assert.deepEqual(browser.messages, [
+                { to: ORIGIN + "/mcrServiceWorker.js", data: { type: "session-changed" } },
+            ]);
+        });
 
-    it("logs registration errors instead of throwing", async () => {
-        const browser = installBrowser({ registerError: new TypeError("SecurityError") });
-        await registerMCRServiceWorker();
-        assert.equal(browser.logs.filter((l) => l.level === "error").length, 1);
+        it("does nothing without a controlling worker", () => {
+            installBrowser();
+            assert.doesNotThrow(() => notifySessionChanged());
+        });
     });
 
     describe("together with the worker", () => {
-        // The worker is started from the URL the page registered, and the page's messages
-        // are delivered to it.
-        function browserWithWorker(server) {
+        // The page talks to a worker running in the harness: registering starts it from the
+        // registered URL and scope, and its clients.claim() makes it the controller of the page.
+        function browserWithWorker(server, { alreadyActive = false } = {}) {
             const workers = [];
             const browser = installBrowser({
-                state: "active",
-                onRegister: async (url) => {
-                    const sw = await startActiveServiceWorker({ server, scriptUrl: new URL(url, ORIGIN).href });
+                onRegister: async (url, options, b) => {
+                    let sw;
+                    const pageWorker = b.worker(url, (data) => sw.postMessage(data));
+                    sw = startServiceWorker({
+                        server,
+                        scriptUrl: url,
+                        scope: options.scope,
+                        onClaim: () => b.takeControl(pageWorker),
+                    });
                     workers.push(sw);
-                    return { postMessage: (data) => sw.postMessage(data) };
+                    if (alreadyActive) {
+                        // e.g. a hard reload: the worker is active, but does not control the page
+                        return { installing: null, waiting: null, active: pageWorker };
+                    }
+                    // first visit: the worker installs and activates in the background
+                    setImmediate(async () => {
+                        await sw.install();
+                        await sw.activate();
+                    });
+                    return { installing: pageWorker, waiting: null, active: null };
                 },
             });
             return { browser, workers };
         }
 
-        const options = (server) => ({
-            webApplicationBaseURL: server.origin + server.contextPath,
-            jwtResource: server.jwtUrl,
-        });
-
-        it("authenticates REST API requests in an application with context path", async () => {
+        it("authenticates the first REST API request of a page on its first visit", async () => {
             const server = new FakeMyCoRe({ contextPath: "/mir/" });
             const { workers } = browserWithWorker(server);
-            await registerMCRServiceWorker(options(server));
 
+            assert.equal(await registerMCRServiceWorker({ webApplicationBaseURL: server.scope }), true);
             const response = await workers[0].fetch(server.apiUrl("v2/objects")).response;
             assert.equal((await response.json()).user, "editor");
         });
 
-        it("keeps the configuration when the browser restarts the worker",
-            knownBug("the configuration exists only in the worker's memory"), async () => {
-                // Covers fixes that pass the configuration via the script URL. A fix that stores it
-                // in IndexedDB needs a storage fake in the harness to be tested here.
-                const server = new FakeMyCoRe({ contextPath: "/mir/" });
-                const { browser, workers } = browserWithWorker(server);
-                await registerMCRServiceWorker(options(server));
-                await workers[0].settle();
+        it("controls the page again after a hard reload", async () => {
+            const server = new FakeMyCoRe({ contextPath: "/mir/" });
+            browserWithWorker(server, { alreadyActive: true });
+            assert.equal(await registerMCRServiceWorker({ webApplicationBaseURL: server.scope }), true);
+        });
 
-                const restarted = startServiceWorker({
-                    server,
-                    scriptUrl: new URL(browser.registrations[0].url, ORIGIN).href,
-                });
-                const response = await restarted.fetch(server.apiUrl("v2/public/objects")).response;
-                assert.equal((await response.json()).user, "editor");
-                assert.ok(server.jwtRequests.every((r) => r.url === server.jwtUrl), "token fetched from wrong URL");
-            });
+        it("keeps the configuration when the browser restarts the worker", async () => {
+            const server = new FakeMyCoRe({ apiPaths: ["rest/"] });
+            const { browser } = browserWithWorker(server);
+            await registerMCRServiceWorker({ apiBaseURLs: [server.scope + "rest/"] });
+
+            const restarted = startServiceWorker({ server, scriptUrl: browser.registrations[0].url });
+            const response = await restarted.fetch(server.apiUrl("objects")).response;
+            assert.equal((await response.json()).user, "editor");
+        });
+
+        it("uses a new token after notifySessionChanged()", async () => {
+            const server = new FakeMyCoRe();
+            const { workers } = browserWithWorker(server);
+            await registerMCRServiceWorker();
+            await workers[0].fetch(server.apiUrl("v2/objects")).response;
+
+            server.sessionUser = "admin";
+            notifySessionChanged();
+            const response = await workers[0].fetch(server.apiUrl("v2/admin/settings")).response;
+            assert.equal((await response.json()).user, "admin");
+        });
     });
 });
