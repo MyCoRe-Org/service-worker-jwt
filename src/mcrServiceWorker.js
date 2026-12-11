@@ -160,9 +160,12 @@ function requestToken() {
     tokenRequested = true;
     const request = (async () => {
         const result = await loadToken();
-        if (generation === sessionGeneration) {
-            token = result;
+        if (generation !== sessionGeneration) {
+            // The session changed meanwhile: requests waiting for this token are sent after the
+            // change, so they get a token of the current session instead.
+            return currentToken();
         }
+        token = result;
         return result;
     })().finally(() => {
         if (tokenRequest === request) {

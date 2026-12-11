@@ -256,18 +256,20 @@ describe("guests and login", () => {
         assert.equal((await response.json()).user, "admin");
     });
 
-    it("ignores a token request that was started before the session changed", async () => {
+    it("does not use a token requested before the session changed", async () => {
         const server = new FakeMyCoRe();
         const sw = await startActiveServiceWorker({ server });
+        // The token response for the old session (editor) is held back while the session changes.
         const releaseJwt = server.holdJwtResponses();
-        const first = sw.fetch(server.apiUrl("v2/objects/first")).response;
+        const waiting = sw.fetch(server.apiUrl("v2/objects"), { method: "POST", body: "payload" }).response;
         await new Promise((resolve) => setImmediate(resolve));
 
         server.sessionUser = "admin";
         sw.postMessage({ type: "session-changed" });
         releaseJwt();
-        await first;
 
+        // A request still waiting for the token is sent after the change, so it must not go out as editor.
+        assert.deepEqual(await (await waiting).json(), { user: "admin", method: "POST", body: "payload" });
         const response = await sw.fetch(server.apiUrl("v2/admin/settings")).response;
         assert.equal((await response.json()).user, "admin");
     });
